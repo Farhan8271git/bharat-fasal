@@ -11,8 +11,6 @@ const MANDI_API_URL =
 
 const REQUEST_TIMEOUT = 15000;
 
-const inFlightRequests = new Map();
-
 const normalizeMandiRecord = (record) => ({
   ...record,
   commodity: record.commodity ?? record.Commodity ?? "",
@@ -85,77 +83,6 @@ const getCachedRecords = (cachedData, limit, source) => {
   };
 };
 
-const fetchGovernmentData = async (limit) => {
-  const apiKey = process.env.DATA_GOV_API_KEY?.trim();
-
-  if (!apiKey) {
-    throw new Error("Government Mandi API credentials are not configured");
-  }
-
-  const url = new URL(MANDI_API_URL);
-
-  url.searchParams.set("api-key", apiKey);
-  url.searchParams.set("format", "json");
-  url.searchParams.set("limit", String(limit));
-
-  const response = await fetch(url, {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT),
-  });
-
-  if (!response.ok) {
-    throw new Error(
-      `Government Mandi API returned HTTP ${response.status}`
-    );
-  }
-
-  const responseData = await response.json();
-
-  return normalizeMandiResponse(responseData);
-};
-
-const persistMandiData = async (data) => {
-  try {
-    await updatePriceHistory(data.records);
-  } catch (error) {
-    console.error("Mandi price history update failed:", error.message);
-  }
-
-  try {
-    await setFileCache(data);
-  } catch (error) {
-    console.error("Mandi file cache update failed:", error.message);
-  }
-};
-
-const fetchAndCacheMandiData = async (limit) => {
-  const governmentData = await fetchGovernmentData(limit);
-
-  setMemoryCache(governmentData);
-
-  await persistMandiData(governmentData);
-
-  return {
-    ...governmentData,
-    cacheSource: "government-api",
-  };
-};
-
-const getFileCacheFallback = async (limit) => {
-  try {
-    const fileCache = await getFileCache();
-
-    return getCachedRecords(fileCache, limit, "file");
-  } catch (error) {
-    console.error("Mandi file cache read failed:", error.message);
-
-    return null;
-  }
-};
-
 const createServiceUnavailableError = (cause) => {
   const error = new Error(
     "Mandi price service is temporarily unavailable"
@@ -168,57 +95,184 @@ const createServiceUnavailableError = (cause) => {
   return error;
 };
 
-const loadMandiPrices = async (limit, memoryCache) => {
-  try {
-    return await fetchAndCacheMandiData(limit);
-  } catch (error) {
-    console.error("Mandi government API request failed:", error.message);
+const createGovernmentApiClient = () => ({
+  fetchData: async (limit) => {
+    const apiKey = process.env.DATA_GOV_API_KEY?.trim();
 
-    const memoryFallback = getCachedRecords(
-      memoryCache?.data,
+    if (!apiKey) {
+      throw new Error(
+        "Government Mandi API credentials are not configured"
+      );
+    }
+
+    const url = new URL(MANDI_API_URL);
+
+    url.searchParams.set("api-key", apiKey);
+    url.searchParams.set("format", "json");
+    url.searchParams.set("limit", String(limit));
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+      },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `Government Mandi API returned HTTP ${response.status}`
+      );
+    }
+
+    return response.json();
+  },
+});
+
+export const createMandiService = (dependencies) => {
+  const {
+    fetchData,
+    getMemoryCache: readMemoryCache,
+    setMemoryCache: writeMemoryCache,
+    getFileCache: readFileCache,
+    setFileCache: writeFileCache,
+    updatePriceHistory: persistPriceHistory,
+  } = dependencies;
+
+  const inFlightRequests = new Map();
+
+  const persistMandiData = async (data) => {
+    try {
+      await persistPriceHistory(data.records);
+    } catch (error) {
+      console.error(
+        "Mandi price history update failed:",
+        error.message
+      );
+    }
+
+    try {
+      await writeFileCache(data);
+    } catch (error) {
+      console.error(
+        "Mandi file cache update failed:",
+        error.message
+      );
+    }
+  };
+
+  const fetchAndCacheMandiData = async (limit) => {
+    const response = await fetchData(limit);
+    const governmentData = normalizeMandiResponse(response);
+
+    writeMemoryCache(governmentData);
+
+    await persistMandiData(governmentData);
+
+    return {
+      ...governmentData,
+      records: governmentData.records.slice(0, limit),
+      count: Math.min(governmentData.records.length, limit),
       limit,
-      "memory-stale"
+      cacheSource: "government-api",
+    };
+  };
+
+  const getFileCacheFallback = async (limit) => {
+    try {
+      const fileCache = await readFileCache();
+
+      return getCachedRecords(fileCache, limit, "file");
+    } catch (error) {
+      console.error(
+        "Mandi file cache read failed:",
+        error.message
+      );
+
+      return null;
+    }
+  };
+
+  const loadMandiPrices = async (limit, memoryCache) => {
+    try {
+      return await fetchAndCacheMandiData(limit);
+    } catch (error) {
+      console.error(
+        "Mandi government API request failed:",
+        error.message
+      );
+
+      const memoryFallback = getCachedRecords(
+        memoryCache?.data,
+        limit,
+        "memory-stale"
+      );
+
+      if (memoryFallback?.records.length > 0) {
+        return memoryFallback;
+      }
+
+      const fileFallback = await getFileCacheFallback(limit);
+
+      if (fileFallback?.records.length > 0) {
+        return fileFallback;
+      }
+
+      throw createServiceUnavailableError(error);
+    }
+  };
+
+  const getMandiPrices = async (limit) => {
+    const memoryCache = readMemoryCache();
+
+    if (
+      memoryCache?.isFresh &&
+      memoryCache.data.records?.length >= limit
+    ) {
+      return getCachedRecords(
+        memoryCache.data,
+        limit,
+        "memory"
+      );
+    }
+
+    const existingRequest = inFlightRequests.get(limit);
+
+    if (existingRequest) {
+      return existingRequest;
+    }
+
+    const requestPromise = loadMandiPrices(
+      limit,
+      memoryCache
     );
 
-    if (memoryFallback?.records.length > 0) {
-      return memoryFallback;
+    inFlightRequests.set(limit, requestPromise);
+
+    try {
+      return await requestPromise;
+    } finally {
+      if (inFlightRequests.get(limit) === requestPromise) {
+        inFlightRequests.delete(limit);
+      }
     }
+  };
 
-    const fileFallback = await getFileCacheFallback(limit);
-
-    if (fileFallback?.records.length > 0) {
-      return fileFallback;
-    }
-
-    throw createServiceUnavailableError(error);
-  }
+  return {
+    getMandiPrices,
+  };
 };
 
-export const getMandiPrices = async (limit) => {
-  const memoryCache = getMemoryCache();
+const governmentApiClient = createGovernmentApiClient();
 
-  if (
-    memoryCache?.isFresh &&
-    memoryCache.data.records?.length >= limit
-  ) {
-    return getCachedRecords(memoryCache.data, limit, "memory");
-  }
+const productionMandiService = createMandiService({
+  fetchData: governmentApiClient.fetchData,
+  getMemoryCache,
+  setMemoryCache,
+  getFileCache,
+  setFileCache,
+  updatePriceHistory,
+});
 
-  const existingRequest = inFlightRequests.get(limit);
-
-  if (existingRequest) {
-    return existingRequest;
-  }
-
-  const requestPromise = loadMandiPrices(limit, memoryCache);
-
-  inFlightRequests.set(limit, requestPromise);
-
-  try {
-    return await requestPromise;
-  } finally {
-    if (inFlightRequests.get(limit) === requestPromise) {
-      inFlightRequests.delete(limit);
-    }
-  }
-};
+export const getMandiPrices = (limit) =>
+  productionMandiService.getMandiPrices(limit);
